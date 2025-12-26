@@ -1,0 +1,31 @@
+User: "iPhone 15 Pro, 80k-90k, Connaught Place Delhi"
+    ↓
+[NLP] Parse query
+    product: "iPhone 15 Pro"
+    price: 80000-90000
+    location: "Connaught Place Delhi"
+    ↓
+[Google Maps API] 
+    Search: "iPhone stores in Connaught Place Delhi"
+    Returns: 10 stores with names, addresses, phones
+    ↓
+[Apify - Instagram/Facebook]
+    For EACH store from Google Maps:
+        - Search Instagram for "@storename"
+        - Check recent posts for "iPhone 15 Pro"
+        - Extract price from posts if mentioned
+        - Verify they currently stock the product
+    ↓
+[Merge Data]
+    Store 1: 
+        - Name: Apple Store CP (from Google Maps)
+        - Address: Block A, CP (from Google Maps)
+        - Phone: +91-XXX (from Google Maps)
+        - Has iPhone 15 Pro: YES (from Instagram)
+        - Price: ₹89,900 (from Instagram post)
+        - Last updated: 2 days ago (from Instagram)
+    ↓
+[Filter by price range]
+    Show only stores with prices in 80k-90k range
+    ↓
+Return to User
