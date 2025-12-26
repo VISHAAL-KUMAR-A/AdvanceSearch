@@ -62,8 +62,8 @@ class SearchView(APIView):
                 'product_name': parsed_query['product_name'],
                 'filters_applied': parsed_query.get('filters', {}),
                 'locations_searched': parsed_query.get('locations', []),
-                # List of products with store info
                 'products_found': search_results['products'],
+                'stores_found': search_results.get('stores', []),
                 'total_products': search_results['total_products'],
                 'total_stores_searched': search_results['total_stores_searched'],
                 'search_time': search_results['search_time'],

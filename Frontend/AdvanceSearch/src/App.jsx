@@ -133,19 +133,37 @@ function App() {
               </div>
             </div>
 
-            {results.total_products === 0 ? (
+            {/* Show products if available */}
+            {results.total_products > 0 && (
+              <div className="stores-grid">
+                {results.products_found.map((product, idx) => (
+                  <ProductCard key={`product-${idx}`} product={product} />
+                ))}
+              </div>
+            )}
+
+            {/* Show stores even if no products found */}
+            {results.stores_found && results.stores_found.length > 0 && (
+              <div style={{ marginTop: results.total_products > 0 ? '2rem' : '0' }}>
+                <h3 style={{ marginBottom: '1rem', fontSize: '1.5rem' }}>
+                  🏪 Stores Found ({results.stores_found.length})
+                </h3>
+                <div className="stores-grid">
+                  {results.stores_found.map((store, idx) => (
+                    <StoreCard key={`store-${idx}`} store={store} />
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Show empty state only if no stores and no products */}
+            {results.total_products === 0 && (!results.stores_found || results.stores_found.length === 0) && (
               <div className="empty-state">
                 <svg fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9.172 16.172a4 4 0 015.656 0M9 10h.01M15 10h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
                 </svg>
-                <h3>No products found</h3>
-                <p>Try adjusting your search criteria or disable test mode to search real Instagram data</p>
-              </div>
-            ) : (
-              <div className="stores-grid">
-                {results.products_found.map((product, idx) => (
-                  <ProductCard key={idx} product={product} />
-                ))}
+                <h3>No stores or products found</h3>
+                <p>Try adjusting your search criteria or check if the location is correct</p>
               </div>
             )}
           </div>
@@ -161,6 +179,154 @@ function App() {
           </div>
         )}
       </div>
+    </div>
+  )
+}
+
+function StoreCard({ store }) {
+  return (
+    <div className="store-card">
+      <div className="store-header">
+        <div>
+          <h3 className="store-name">{store.name || 'Unknown Store'}</h3>
+          {store.has_products && store.product_count > 0 && (
+            <div style={{ marginTop: '0.5rem' }}>
+              <span style={{ 
+                background: 'var(--success)', 
+                color: 'white', 
+                padding: '4px 12px', 
+                borderRadius: '4px',
+                fontSize: '0.85rem',
+                fontWeight: 'bold'
+              }}>
+                ✅ {store.product_count} product{store.product_count !== 1 ? 's' : ''} found
+              </span>
+            </div>
+          )}
+          {!store.has_products && (
+            <div style={{ marginTop: '0.5rem' }}>
+              <span style={{ 
+                background: 'var(--text-muted)', 
+                color: 'white', 
+                padding: '4px 12px', 
+                borderRadius: '4px',
+                fontSize: '0.85rem'
+              }}>
+                ℹ️ No Instagram posts found
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Store Information */}
+      <div className="store-info" style={{ 
+        borderTop: '1px solid var(--border)', 
+        paddingTop: '1rem',
+        marginTop: '1rem'
+      }}>
+        {store.address && (
+          <div className="store-info-item">
+            <span className="store-info-icon">📍</span>
+            <span>{store.address}</span>
+          </div>
+        )}
+        
+        {store.phone && (
+          <div className="store-info-item">
+            <span className="store-info-icon">📞</span>
+            <span>{store.phone}</span>
+          </div>
+        )}
+
+        {store.google_rating && (
+          <div className="store-info-item">
+            <span className="store-info-icon">⭐</span>
+            <span>{store.google_rating}/5 ({store.google_reviews_count || 0} reviews)</span>
+          </div>
+        )}
+
+        {store.website && (
+          <div className="store-info-item">
+            <span className="store-info-icon">🌐</span>
+            <a href={store.website} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--primary)' }}>
+              Visit Website
+            </a>
+          </div>
+        )}
+      </div>
+
+      {/* Social Media Links */}
+      {(store.instagram_handle || store.facebook_page) && (
+        <div className="social-links" style={{ marginTop: '1rem' }}>
+          {store.instagram_handle && (
+            <a 
+              href={`https://instagram.com/${store.instagram_handle.replace('@', '')}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="social-link"
+            >
+              📷 Instagram
+            </a>
+          )}
+          {store.facebook_page && (
+            <a 
+              href={store.facebook_page}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="social-link"
+            >
+              👍 Facebook
+            </a>
+          )}
+        </div>
+      )}
+
+      {/* Show products summary if store has any */}
+      {store.products && store.products.length > 0 && (
+        <div style={{ 
+          marginTop: '1.5rem', 
+          paddingTop: '1rem',
+          borderTop: '1px solid var(--border)'
+        }}>
+          <h4 style={{ fontSize: '1rem', marginBottom: '0.75rem' }}>📦 Products from this store:</h4>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+            {store.products.map((product, idx) => (
+              <div key={`store-product-${idx}`} style={{
+                padding: '0.75rem',
+                background: 'var(--bg-secondary)',
+                borderRadius: '6px',
+                border: '1px solid var(--border)'
+              }}>
+                <div style={{ fontWeight: 'bold', marginBottom: '0.25rem' }}>
+                  {product.name || 'Product'}
+                </div>
+                {product.price && (
+                  <div style={{ color: 'var(--success)', fontWeight: 'bold' }}>
+                    ₹{parseFloat(product.price).toLocaleString('en-IN')}
+                  </div>
+                )}
+                {product.post_url && (
+                  <a 
+                    href={product.post_url} 
+                    target="_blank" 
+                    rel="noopener noreferrer"
+                    style={{ 
+                      color: 'var(--primary)',
+                      textDecoration: 'none',
+                      fontSize: '0.85rem',
+                      marginTop: '0.25rem',
+                      display: 'inline-block'
+                    }}
+                  >
+                    View Instagram Post →
+                  </a>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   )
 }

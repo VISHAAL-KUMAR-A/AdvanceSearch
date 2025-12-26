@@ -1,296 +1,230 @@
-"""
-Services for handling search operations
-"""
 import re
 import json
 import hashlib
 from datetime import timedelta
 from django.utils import timezone
 from django.conf import settings
+from apify_client import ApifyClient
+import ollama
 
 
 class NLPParser:
-    """Parse natural language queries into structured data"""
-
-    def __init__(self):
-        self.price_patterns = [
-            r'(\d+)k?\s*-?\s*to\s+(\d+)k?',  # 8k to 25k, 8k-25k
-            r'(\d+)k?\s*-\s*(\d+)k?',  # 80k-90k, 80-90
-            r'range\s+of\s+(\d+)k?\s*-?\s*to\s+(\d+)k?',  # range of 8k to 25k
-            r'between\s+(\d+)k?\s*and\s+(\d+)k?',  # between 8k and 25k
-            r'under\s+(\d+)k?',  # under 90k
-            r'below\s+(\d+)k?',  # below 90k
-            r'above\s+(\d+)k?',  # above 80k
-            r'around\s+(\d+)k?',  # around 85k
-            r'₹?\s*(\d+,?\d*)\s*-\s*₹?\s*(\d+,?\d*)',  # ₹80,000 - ₹90,000
-        ]
-
-        self.categories = [
-            'electronics', 'mobile', 'phone', 'smartphone', 'phones',
-            'laptop', 'computer', 'tablet', 'accessories',
-            'clothing', 'fashion', 'apparel', 'shoes',
-            'furniture', 'home', 'decor',
-            'books', 'stationery',
-            'grocery', 'food', 'restaurant'
-        ]
-
-        self.colors = [
-            'black', 'white', 'red', 'blue', 'green', 'yellow',
-            'silver', 'gold', 'rose gold', 'gray', 'grey',
-            'purple', 'pink', 'orange', 'brown'
-        ]
+    def __init__(self, model_name="gemma3:4b"):
+        self.model_name = model_name
+        self.client = ollama
 
     def parse_natural_query(self, query):
-        """
-        Parse a complete natural language query into structured data
+        try:
+            prompt = f"""Extract JSON from: "{query}"
 
-        Args:
-            query: Natural language string like "I am searching for black color phones with a range of 8k to 25k in whitefield Bangalore"
+Return JSON only:
+{{"product_name": "main product/brand", "locations": ["location1", "location2"], "price_min": number or null,
+    "price_max": number or null, "color": "color" or null, "category": "category" or null}}
 
-        Returns:
-            dict: {
-                'product_name': str,
-                'product_description': str,
+Rules:
+- Convert "10k"=10000, "50k"=50000
+- Locations: Indian cities, areas, pincodes (all locations are in India)
+- category lowercase (phones, perfumes, shoes)
+- price_min/price_max: null if not specified
+- If no location specified, return empty locations array []
+
+Examples:
+"phones in Mumbai" -> {{"product_name": "phones", "locations": ["Mumbai"], "price_min": null, "price_max": null, "color": null, "category": "phones"}}
+"perfumes about 10k in Bangalore" -> {{"product_name": "perfumes", "locations": ["Bangalore"], "price_min": 10000, "price_max": 10000, "color": null, "category": "perfumes"}}
+"shoes 10k to 20k" -> {{"product_name": "shoes", "locations": [], "price_min": 10000, "price_max": 20000, "color": null, "category": "shoes"}}
+
+JSON:"""
+
+            response = self.client.generate(
+                model=self.model_name,
+                prompt=prompt,
+                options={
+                    "temperature": 0.0,
+                    "num_predict": 200,
+                }
+            )
+            response_text = response.get('response', '')
+
+            json_str = self._extract_json_from_response(response_text)
+
+            if json_str:
+                parsed = json.loads(json_str)
+            else:
+                parsed = self._fallback_parse(query)
+
+            category = parsed.get('category')
+            if category:
+                category = str(category).lower()
+
+            result = {
+                'product_name': parsed.get('product_name', ''),
+                'locations': parsed.get('locations', []),
                 'filters': {
-                    'price_min': float,
-                    'price_max': float,
-                    'category': str,
-                    'color': str,
+                    'price_min': parsed.get('price_min'),
+                    'price_max': parsed.get('price_max'),
+                    'color': parsed.get('color'),
+                    'category': category
                 },
-                'locations': list[str],
-                'raw_query': str
+                'raw_query': query
             }
-        """
-        query_lower = query.lower()
 
-        result = {
-            'product_name': '',
-            'product_description': '',
-            'filters': {},
+            result['locations'] = [
+                loc for loc in result['locations'] if loc and loc.strip()]
+
+            if not result['product_name']:
+                result['product_name'] = query.split(
+                )[0] if query.split() else "Product"
+
+            return result
+
+        except Exception as e:
+            print(f"⚠️ Error parsing query with Ollama: {str(e)}")
+            return self._fallback_parse(query)
+
+    def _extract_json_from_response(self, text):
+        import re
+        start_idx = text.find('{')
+        if start_idx == -1:
+            return None
+
+        brace_count = 0
+        end_idx = start_idx
+        for i in range(start_idx, len(text)):
+            if text[i] == '{':
+                brace_count += 1
+            elif text[i] == '}':
+                brace_count -= 1
+                if brace_count == 0:
+                    end_idx = i
+                    break
+
+        if brace_count == 0 and end_idx > start_idx:
+            json_str = text[start_idx:end_idx + 1]
+            return json_str
+
+        json_match = re.search(
+            r'\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}', text, re.DOTALL)
+        if json_match:
+            return json_match.group(0)
+
+        return None
+
+    def _fallback_parse(self, query):
+        return {
+            'product_name': query,
             'locations': [],
-            'raw_query': query
+            'price_min': None,
+            'price_max': None,
+            'color': None,
+            'category': None
         }
 
-        # Extract price range
-        price_data = self._extract_price(query_lower)
-        if price_data:
-            result['filters'].update(price_data)
-
-        # Extract category/product type
-        category = self._extract_category(query_lower)
-        if category:
-            result['filters']['category'] = category
-            result['product_name'] = category
-
-        # Extract color
-        color = self._extract_color(query_lower)
-        if color:
-            result['filters']['color'] = color
-            result['product_description'] = f"{color} colored"
-
-        # Extract location
-        locations = self._extract_locations_from_query(query)
-        if locations:
-            result['locations'] = locations
-
-        # Build product name if not set
-        if not result['product_name']:
-            result['product_name'] = self._guess_product_name(query_lower)
-
-        return result
-
-    def _extract_color(self, text):
-        """Extract color from text"""
-        for color in self.colors:
-            if color in text:
-                return color
-        return None
-
-    def _extract_locations_from_query(self, text):
-        """Extract locations from natural language query"""
-        # Look for location indicators
-        location_indicators = [
-            r'in\s+([a-zA-Z\s]+?)(?:\s+and\s+|$)',
-            r'at\s+([a-zA-Z\s]+?)(?:\s+and\s+|$)',
-            r'near\s+([a-zA-Z\s]+?)(?:\s+and\s+|$)',
-            r'around\s+([a-zA-Z\s]+?)(?:\s+and\s+|$)',
-        ]
-
-        locations = []
-        for pattern in location_indicators:
-            matches = re.finditer(pattern, text, re.IGNORECASE)
-            for match in matches:
-                location = match.group(1).strip()
-                # Clean up the location
-                # Remove trailing period
-                location = re.sub(r'\s*\.$', '', location)
-                if location and len(location) > 2:
-                    locations.append(location)
-
-        # If no locations found with indicators, try to find city names
-        if not locations:
-            # Common Indian cities
-            cities = ['bangalore', 'delhi', 'mumbai', 'chennai', 'kolkata', 'hyderabad',
-                      'pune', 'ahmedabad', 'jaipur', 'lucknow', 'whitefield', 'koramangala',
-                      'indiranagar', 'jayanagar', 'btm', 'hsr', 'marathahalli']
-            for city in cities:
-                if city in text.lower():
-                    # Try to get more context around the city name
-                    pattern = rf'\b(\w+\s+)?{city}(\s+\w+)?\b'
-                    match = re.search(pattern, text, re.IGNORECASE)
-                    if match:
-                        locations.append(match.group(0).strip())
-
-        return list(set(locations)) if locations else []
-
-    def _guess_product_name(self, text):
-        """Try to guess product name from query"""
-        # Look for common product indicators
-        product_patterns = [
-            r'searching for\s+(.+?)\s+(?:with|in|at|near)',
-            r'looking for\s+(.+?)\s+(?:with|in|at|near)',
-            r'want\s+(?:to buy\s+)?(.+?)\s+(?:with|in|at|near)',
-            r'need\s+(.+?)\s+(?:with|in|at|near)',
-        ]
-
-        for pattern in product_patterns:
-            match = re.search(pattern, text, re.IGNORECASE)
-            if match:
-                product = match.group(1).strip()
-                # Clean up common words
-                product = re.sub(r'\b(a|an|the|some)\b', '',
-                                 product, flags=re.IGNORECASE).strip()
-                return product
-
-        # Fallback: use category if found
-        return self._extract_category(text) or 'product'
-
-    def _extract_price(self, text):
-        """Extract price range from text"""
-        text = text.lower()
-
-        # Try different price patterns
-        for pattern in self.price_patterns:
-            match = re.search(pattern, text)
-            if match:
-                groups = match.groups()
-
-                if len(groups) == 2:
-                    # Range pattern (e.g., 80k-90k)
-                    min_val = self._normalize_price(groups[0])
-                    max_val = self._normalize_price(groups[1])
-                    return {'price_min': min_val, 'price_max': max_val}
-                elif len(groups) == 1:
-                    # Single value pattern
-                    val = self._normalize_price(groups[0])
-                    if 'under' in text or 'below' in text:
-                        return {'price_max': val}
-                    elif 'above' in text:
-                        return {'price_min': val}
-                    elif 'around' in text:
-                        # +/- 10% range
-                        return {
-                            'price_min': val * 0.9,
-                            'price_max': val * 1.1
-                        }
-
-        return {}
-
-    def _normalize_price(self, price_str):
-        """Convert price string to float (handles k suffix and commas)"""
-        price_str = price_str.replace(',', '').strip()
-
+    def extract_with_ollama(self, text, extraction_type, context=""):
         try:
-            value = float(price_str)
-            # If value is less than 1000, it's likely in thousands (k)
-            if value < 1000:
-                return value * 1000
-            return value
-        except:
-            return 0
+            prompts = {
+                'price': f"""Extract price from: "{text}"
+Return number only (convert 10k=10000, 25k=25000). If none, return "null".
+Number:""",
 
-    def _extract_category(self, text):
-        """Extract category from text"""
-        text = text.lower()
-        for category in self.categories:
-            if category in text:
-                return category
-        return None
+                'color': f"""Extract color from: "{text}"
+Return lowercase color name (black, white, red, blue, green, yellow, silver, gold, purple, pink, orange, brown, gray). If none, return "null".
+Color:""",
 
-    def _extract_locations(self, text):
-        """Extract locations from text"""
-        # Split by common separators
-        separators = [',', ';', '|', ' and ', ' & ']
-        locations = [text]
+                'product_name': f"""Extract product name/model from: "{text}"
+Context: {context}
+Return product name (e.g., "Samsung Galaxy S21", "iPhone 13 Pro") or "null".
+Product:""",
 
-        for sep in separators:
-            new_locations = []
-            for loc in locations:
-                new_locations.extend([l.strip()
-                                     for l in loc.split(sep) if l.strip()])
-            locations = new_locations
+                'instagram_username': f"""Convert to Instagram username: "{text}"
+Rules: lowercase, underscores for spaces, no special chars, max 30 chars.
+Username:""",
 
-        # Filter out empty strings and return unique locations
-        return list(set([loc for loc in locations if loc]))
+                'category_match': f"""Does this product match category "{context}"?
+Product: "{text}"
+Category: "{context}"
+Return "yes" or "no" only.
+Answer:"""
+            }
+
+            if extraction_type not in prompts:
+                return None
+
+            response = self.client.generate(
+                model=self.model_name,
+                prompt=prompts[extraction_type],
+                options={
+                    "temperature": 0.0,
+                    "num_predict": 50,
+                }
+            )
+
+            result = response.get('response', '').strip()
+            result = result.replace('null', '').replace('None', '').strip()
+            if not result or result.lower() in ['null', 'none', '']:
+                return None
+
+            return result
+
+        except Exception as e:
+            print(
+                f"⚠️ Error extracting {extraction_type} with Ollama: {str(e)}")
+            return None
 
 
 class GoogleMapsService:
-    """Service for Google Maps search via Apify"""
-
     def __init__(self):
-        from apify_client import ApifyClient
         self.api_key = settings.APIFY_API_KEY
         self.client = ApifyClient(self.api_key) if self.api_key else None
 
     def search_stores(self, product_name, locations):
-        """
-        Search for stores using Apify Google Maps scraper
-
-        Args:
-            product_name: Name of the product
-            locations: List of location strings
-
-        Returns:
-            list: List of store dictionaries
-        """
         if not self.client:
             raise ValueError("Apify API key not configured")
 
         all_stores = []
 
-        for location in locations:
-            try:
-                # Search query: "{product_name} stores in {location}"
-                query = f"{product_name} stores in {location}"
+        # If no locations provided, default to India
+        if not locations or len(locations) == 0:
+            locations = ["India"]
 
+        # Ensure all locations are in India - append "India" if not already present
+        india_locations = []
+        for location in locations:
+            if location:
+                location_lower = location.lower()
+                # Check if location already mentions India
+                if 'india' not in location_lower and 'indian' not in location_lower:
+                    # Add India to ensure results are from India
+                    india_locations.append(f"{location}, India")
+                else:
+                    india_locations.append(location)
+            else:
+                india_locations.append("India")
+
+        for location in india_locations:
+            try:
+                query = f"{product_name} stores in {location}"
                 print(f"Searching Google Maps via Apify: {query}")
 
-                # Use Apify's Google Maps scraper
-                # Actor: compass/crawler-google-places (one of the most popular)
                 run_input = {
                     "searchStringsArray": [query],
-                    "maxCrawledPlacesPerSearch": 10,  # Limit to 10 stores per location
+                    "maxCrawledPlacesPerSearch": 10,
                     "language": "en",
                     "skipClosedPlaces": True,
                 }
 
-                # Run the actor and wait for it to finish
                 run = self.client.actor(
                     "compass/crawler-google-places").call(run_input=run_input)
 
-                # Fetch results from the dataset
                 items = self.client.dataset(
                     run["defaultDatasetId"]).list_items().items
 
                 print(f"✅ Apify returned {len(items)} items")
 
-                # Debug: Print first item structure if available
                 if items:
                     print(f"📋 Sample item keys: {list(items[0].keys())}")
                     print(
                         f"📋 Sample item: {json.dumps(items[0], indent=2, default=str)[:500]}")
 
-                # Parse each result
                 for item in items:
                     store_data = self._parse_apify_place(item)
                     if store_data:
@@ -300,25 +234,45 @@ class GoogleMapsService:
                             f"⚠️ Failed to parse item: {item.get('title', 'No title')}")
 
             except Exception as e:
-                print(f"Error searching location {location}: {str(e)}")
+                location_str = location if location else "general"
+                print(f"Error searching location {location_str}: {str(e)}")
+                import traceback
+                traceback.print_exc()
                 continue
 
         return all_stores
 
     def _parse_apify_place(self, place):
-        """Parse Apify Google Maps place data"""
         try:
-            # Handle multiple possible field name variations
-            name = (place.get('title') or place.get('name') or
-                    place.get('storeName') or '')
+            # Filter: Only include stores from India
+            country_code = place.get('countryCode', '').upper()
+            if country_code and country_code != 'IN':
+                print(
+                    f"⚠️ Skipping store from {country_code}: {place.get('title', 'Unknown')}")
+                return None
 
+            # Also check address for India
             address = (place.get('address') or place.get('fullAddress') or
                        place.get('location_address') or '')
+            address_lower = address.lower()
+            # If address doesn't contain India indicators, skip (unless countryCode is IN)
+            if not country_code and address:
+                india_indicators = ['india', 'indian', 'in ', 'bangalore', 'mumbai', 'delhi',
+                                    'chennai', 'kolkata', 'hyderabad', 'pune', 'ahmedabad',
+                                    'jaipur', 'surat', 'lucknow', 'kanpur', 'nagpur', 'indore',
+                                    'thane', 'bhopal', 'visakhapatnam', 'patna', 'vadodara',
+                                    'gurgaon', 'coimbatore', 'rajkot', 'kochi', 'ludhiana']
+                if not any(indicator in address_lower for indicator in india_indicators):
+                    print(
+                        f"⚠️ Skipping store (likely not in India): {place.get('title', 'Unknown')} - {address[:50]}")
+                    return None
+
+            name = (place.get('title') or place.get('name') or
+                    place.get('storeName') or '')
 
             phone = (place.get('phone') or place.get('phoneNumber') or
                      place.get('telephone') or '')
 
-            # Get location coordinates
             location = place.get('location', {})
             if isinstance(location, dict):
                 lat = location.get('lat') or location.get('latitude')
@@ -337,9 +291,9 @@ class GoogleMapsService:
                 'google_rating': place.get('totalScore') or place.get('rating'),
                 'google_reviews_count': place.get('reviewsCount', 0) or place.get('reviews', 0),
                 'website': place.get('website', '') or place.get('url', ''),
+                'country_code': country_code or 'IN',  # Default to IN if not specified
             }
 
-            # Only return if we have at least a name
             if store_data['name']:
                 return store_data
             else:
@@ -353,12 +307,11 @@ class GoogleMapsService:
 
 
 class ApifyService:
-    """Service for Apify API interactions (Instagram/Facebook scraping)"""
-
     def __init__(self):
         from apify_client import ApifyClient
         self.api_key = settings.APIFY_API_KEY
         self.client = ApifyClient(self.api_key)
+        self.nlp_parser = NLPParser()  # Add NLP parser for Ollama-based extraction
 
     def enrich_stores_with_social_data(self, stores, product_name):
         """
@@ -381,22 +334,15 @@ class ApifyService:
         for store in stores:
             try:
                 print(f"\n🏪 Processing store: {store['name']}")
-
-                # Search Instagram for store products
                 instagram_data = self._search_instagram(
                     store['name'], product_name)
-
-                # Search Facebook for store products
                 facebook_data = self._search_facebook(
-                    store['name'], product_name)
-
-                # Combine products from both sources
+                    store['name'], product_name
+                )
                 products = instagram_data.get(
                     'products', []) + facebook_data.get('products', [])
 
                 print(f"📦 Found {len(products)} products at {store['name']}")
-
-                # Add store information to each product
                 for product in products:
                     product.update({
                         'store_name': store['name'],
@@ -418,25 +364,19 @@ class ApifyService:
         return all_products
 
     def _search_instagram(self, store_name, product_name):
-        """Search Instagram for store and extract product listings"""
         try:
             if not self.client:
                 return {'handle': None, 'products': []}
 
             print(f"🔍 Searching Instagram for: {store_name}")
-
-            # Step 1: Search for the store's Instagram profile
-            # Using apify/instagram-profile-scraper or similar
             search_input = {
                 "usernames": [self._generate_instagram_username(store_name)],
-                "resultsLimit": 20,  # Get recent 20 posts
+                "resultsLimit": 20,
             }
 
             try:
-                # Use Instagram profile scraper with retry logic
-                # Note: You may need to use different actors based on your Apify subscription
                 max_retries = 3
-                retry_delay = 2  # seconds
+                retry_delay = 2
 
                 for attempt in range(max_retries):
                     try:
@@ -444,13 +384,13 @@ class ApifyService:
                             f"   🔄 Attempt {attempt + 1}/{max_retries} to connect to Apify...")
                         run = self.client.actor("apify/instagram-profile-scraper").call(
                             run_input=search_input,
-                            timeout_secs=90  # Increased timeout
+                            timeout_secs=90
                         )
 
                         items = self.client.dataset(
                             run["defaultDatasetId"]).list_items().items
                         print(f"   ✅ Successfully connected to Apify!")
-                        break  # Success, exit retry loop
+                        break
 
                     except Exception as api_error:
                         error_msg = str(api_error)
@@ -462,34 +402,26 @@ class ApifyService:
                                 f"   ⏳ Waiting {retry_delay} seconds before retry...")
                             import time
                             time.sleep(retry_delay)
-                            retry_delay *= 2  # Exponential backoff
+                            retry_delay *= 2
                         else:
                             print(
                                 f"   ❌ All {max_retries} attempts failed. Skipping this store.")
-                            raise  # Re-raise on final attempt
+                            raise
 
                 print(f"✅ Found {len(items)} Instagram posts")
-
-                # DEBUG: Show sample of what we got
                 if items:
                     print(f"📊 First item keys: {list(items[0].keys())[:20]}")
                     sample_data = {k: str(v)[:100]
                                    for k, v in list(items[0].items())[:5]}
                     print(f"📊 Sample data: {sample_data}")
 
-                # Extract products from posts
                 products = []
-
-                # The Instagram scraper returns PROFILE data, not posts
-                # We need to extract actual posts from the 'latestPosts' field
                 for profile_item in items:
-                    # Check if this is an error response
                     if profile_item.get('error'):
                         print(
                             f"   ⚠️ Profile not found: {profile_item.get('username')}")
                         continue
 
-                    # Extract posts from profile
                     latest_posts = profile_item.get('latestPosts', [])
                     print(
                         f"\n   📱 Found {len(latest_posts)} posts from @{profile_item.get('username')}")
@@ -500,7 +432,6 @@ class ApifyService:
                         product_info = self._extract_product_from_post(
                             post, product_name)
                         if product_info:
-                            # Add store info to product
                             product_info['instagram_username'] = profile_item.get(
                                 'username')
                             products.append(product_info)
@@ -514,7 +445,6 @@ class ApifyService:
 
             except Exception as e:
                 print(f"⚠️ Instagram scraping failed: {str(e)}")
-                # Fallback: Try hashtag search
                 return self._search_instagram_by_hashtag(store_name, product_name)
 
         except Exception as e:
@@ -522,20 +452,27 @@ class ApifyService:
             return {'handle': None, 'products': []}
 
     def _generate_instagram_username(self, store_name):
-        """Generate likely Instagram username from store name"""
-        # Remove special characters and spaces, convert to lowercase
-        username = re.sub(r'[^a-zA-Z0-9_]', '',
-                          store_name.lower().replace(' ', '_'))
-        return username
+        try:
+            username = self.nlp_parser.extract_with_ollama(
+                store_name,
+                extraction_type='instagram_username'
+            )
+            if username:
+                return username[:30]
+            username = store_name.lower().replace(' ', '_').replace('-', '_')
+            username = ''.join(c for c in username if c.isalnum() or c == '_')
+            return username[:30]
+        except Exception as e:
+            print(f"⚠️ Error generating Instagram username: {str(e)}")
+            username = store_name.lower().replace(' ', '_').replace('-', '_')
+            username = ''.join(c for c in username if c.isalnum() or c == '_')
+            return username[:30]
 
     def _search_instagram_by_hashtag(self, store_name, product_name):
-        """Search Instagram by hashtag as fallback"""
         try:
             hashtag = f"{store_name.replace(' ', '').lower()}"
             print(f"🔍 Trying hashtag search: #{hashtag}")
 
-            # This would use apify/instagram-hashtag-scraper
-            # For now, return empty
             return {'handle': None, 'products': []}
 
         except Exception as e:
@@ -543,26 +480,19 @@ class ApifyService:
             return {'handle': None, 'products': []}
 
     def _extract_product_from_post(self, post, product_keyword):
-        """Extract product information from Instagram post"""
         try:
-            # Get caption - Instagram posts have 'caption' field directly
             caption = post.get('caption', '') or ''
 
-            # DEBUG MODE: Show post info
             print(
                 f"      📝 Caption: {caption[:80]}{'...' if len(caption) > 80 else ''}")
 
-            # Extract price from caption
             price = self._extract_price_from_text(caption)
 
-            # Extract product name/model
             product_name = self._extract_product_name_from_caption(
                 caption, product_keyword)
 
-            # Extract color if mentioned
             color = self._extract_color_from_text(caption)
 
-            # DEBUG: Show what we extracted
             if price:
                 print(f"      💰 Found price: ₹{price}")
             if product_name:
@@ -570,7 +500,6 @@ class ApifyService:
             if color:
                 print(f"      🎨 Found color: {color}")
 
-            # Extract image URL - try multiple possible field names
             image_url = (
                 post.get('displayUrl') or
                 post.get('imageUrl') or
@@ -581,7 +510,6 @@ class ApifyService:
                     'url') if isinstance(post.get('images'), dict) else None
             )
 
-            # Extract post URL
             post_url = (
                 post.get('url') or
                 post.get('link') or
@@ -589,14 +517,12 @@ class ApifyService:
                     'shortCode') else None
             )
 
-            # DEBUG: Log image URL if found
             if image_url:
                 print(f"      🖼️ Image URL: {image_url[:80]}...")
             else:
                 print(f"      ⚠️ No image URL found in post")
                 print(f"      📋 Available keys: {list(post.keys())[:10]}")
 
-            # Return ALL posts for debugging (not filtering by keyword)
             return {
                 'name': product_name or "Instagram Post",
                 'price': price,
@@ -614,91 +540,86 @@ class ApifyService:
             return None
 
     def _extract_price_from_text(self, text):
-        """Extract price from text (captions, posts)"""
-        # Price patterns for Indian market
-        patterns = [
-            r'₹\s*(\d+,?\d*)',  # ₹25,000 or ₹25000
-            r'Rs\.?\s*(\d+,?\d*)',  # Rs. 25000 or Rs 25000
-            r'INR\s*(\d+,?\d*)',  # INR 25000
-            r'Price:?\s*₹?\s*(\d+,?\d*)',  # Price: ₹25000
-            r'@\s*₹?\s*(\d+,?\d*)k?',  # @ ₹25k or @ 25000
-        ]
+        try:
+            price_str = self.nlp_parser.extract_with_ollama(
+                text,
+                extraction_type='price'
+            )
 
-        for pattern in patterns:
-            match = re.search(pattern, text, re.IGNORECASE)
-            if match:
-                price_str = match.group(1).replace(',', '')
+            if price_str:
+                price_str = price_str.replace('₹', '').replace(
+                    'Rs', '').replace('INR', '').strip()
+                price_str = price_str.replace(',', '').replace(' ', '')
+
+                if price_str.lower().endswith('k'):
+                    price_str = price_str[:-1]
+                    try:
+                        price = float(price_str) * 1000
+                        return price
+                    except:
+                        pass
+
                 try:
                     price = float(price_str)
-                    # If ends with 'k' in original text, multiply by 1000
-                    if 'k' in match.group(0).lower():
-                        price *= 1000
                     return price
                 except:
-                    continue
+                    pass
 
-        return None
+            return None
+        except Exception as e:
+            print(f"⚠️ Error extracting price with Ollama: {str(e)}")
+            return None
 
     def _extract_color_from_text(self, text):
-        """Extract color from text"""
-        colors = [
-            'black', 'white', 'red', 'blue', 'green', 'yellow',
-            'silver', 'gold', 'rose gold', 'gray', 'grey',
-            'purple', 'pink', 'orange', 'brown', 'cosmic gray',
-            'phantom black', 'cloud white'
-        ]
+        try:
+            color = self.nlp_parser.extract_with_ollama(
+                text,
+                extraction_type='color'
+            )
 
-        text_lower = text.lower()
-        for color in colors:
-            if color in text_lower:
-                return color
+            if color:
+                return color.lower()
 
-        return None
+            return None
+        except Exception as e:
+            print(f"⚠️ Error extracting color with Ollama: {str(e)}")
+            return None
 
     def _extract_product_name_from_caption(self, caption, product_keyword):
-        """Extract specific product name/model from caption"""
-        # Look for patterns like "Samsung Galaxy S21", "iPhone 13 Pro", etc.
-        patterns = [
-            r'(Samsung\s+Galaxy\s+[A-Z0-9\s]+)',
-            r'(Galaxy\s+[A-Z0-9\s]+)',
-            r'(iPhone\s+\d+\s*[A-Za-z]*)',
-            r'([A-Z][a-z]+\s+[A-Z0-9]+(?:\s+[A-Z0-9]+)?)',  # Generic brand model
-        ]
+        try:
+            product_name = self.nlp_parser.extract_with_ollama(
+                caption,
+                extraction_type='product_name',
+                context=f"Looking for products related to: {product_keyword}"
+            )
 
-        for pattern in patterns:
-            match = re.search(pattern, caption, re.IGNORECASE)
-            if match:
-                return match.group(1).strip()
+            if product_name:
+                return product_name.strip()
 
-        return None
+            return None
+        except Exception as e:
+            print(f"⚠️ Error extracting product name with Ollama: {str(e)}")
+            return None
 
     def _search_facebook(self, store_name, product_name):
-        """Search Facebook for store and extract product listings"""
         try:
             if not self.client:
                 return {'page_url': None, 'products': []}
 
             print(f"🔍 Searching Facebook for: {store_name}")
 
-            # Facebook scraping with Apify
-            # Note: Facebook scraping is more restricted and may require specific actors
-            # Common actors: apify/facebook-pages-scraper, apify/facebook-posts-scraper
-
             try:
-                # Search for Facebook page
                 search_input = {
                     "searchQuery": store_name,
                     "maxPosts": 20,
                 }
 
-                # This would use a Facebook scraper actor
                 # run = self.client.actor("apify/facebook-pages-scraper").call(
                 #     run_input=search_input,
                 #     timeout_secs=60
                 # )
                 # items = self.client.dataset(run["defaultDatasetId"]).list_items().items
 
-                # For now, return empty as Facebook scraping needs specific setup
                 print(f"⚠️ Facebook scraping not fully implemented yet")
                 return {'page_url': None, 'products': []}
 
@@ -712,8 +633,6 @@ class ApifyService:
 
 
 class SearchService:
-    """Main search service that orchestrates all components"""
-
     def __init__(self):
         self.nlp_parser = NLPParser()
         self.maps_service = GoogleMapsService()
@@ -732,7 +651,6 @@ class SearchService:
         import time
         start_time = time.time()
 
-        # Check cache first (but allow bypass via query param)
         query_hash = self._generate_query_hash(search_request_data)
         bypass_cache = search_request_data.get('bypass_cache', False)
 
@@ -745,7 +663,6 @@ class SearchService:
                 cached_result['search_time'] = time.time() - start_time
                 return cached_result
 
-        # Parse natural language query
         query = search_request_data.get('query', '')
         parsed_query = self.nlp_parser.parse_natural_query(query)
 
@@ -758,7 +675,6 @@ class SearchService:
         print(f"📍 Locations: {parsed_query['locations']}")
         print(f"{'='*60}\n")
 
-        # Step 1: Search Google Maps for stores
         print("STEP 1: Finding stores on Google Maps...")
         try:
             stores = self.maps_service.search_stores(
@@ -773,7 +689,6 @@ class SearchService:
             stores = []
             print(f"⚠️ Continuing with 0 stores...\n")
 
-        # Step 2: Extract products from stores' social media
         print("STEP 2: Extracting products from stores' Instagram/Facebook...")
         try:
             products = self.apify_service.enrich_stores_with_social_data(
@@ -788,7 +703,6 @@ class SearchService:
             products = []
             print(f"⚠️ Continuing with 0 products...\n")
 
-        # Step 3: Filter products by criteria
         print("STEP 3: Filtering products by criteria...")
         filtered_products = self._filter_products(
             products,
@@ -796,11 +710,76 @@ class SearchService:
         )
         print(f"✅ {len(filtered_products)} products match your criteria\n")
 
+        # Group products by store name (from product data)
+        stores_with_products = {}
+        for product in filtered_products:
+            store_name = product.get('store_name', 'Unknown Store')
+            if store_name not in stores_with_products:
+                stores_with_products[store_name] = {
+                    'products': [],
+                    'instagram_handle': product.get('instagram_handle'),
+                    'facebook_page': product.get('facebook_page'),
+                }
+            stores_with_products[store_name]['products'].append(product)
+
+        # Create enriched stores list - include all stores, even without products
+        # Match stores from Google Maps with products by name
+        enriched_stores = []
+        for store in stores:
+            store_name = store.get('name', '')
+            # Try to find matching products (case-insensitive, partial match)
+            matched_products_key = None
+            for product_store_name in stores_with_products.keys():
+                if store_name.lower() == product_store_name.lower() or \
+                   store_name.lower() in product_store_name.lower() or \
+                   product_store_name.lower() in store_name.lower():
+                    matched_products_key = product_store_name
+                    break
+
+            if matched_products_key:
+                # Store has products - merge Google Maps data with product data
+                product_data = stores_with_products[matched_products_key]
+                enriched_stores.append({
+                    'name': store.get('name', ''),
+                    'address': store.get('address', '') or product_data['products'][0].get('store_address', ''),
+                    'phone': store.get('phone_number', '') or product_data['products'][0].get('store_phone', ''),
+                    'location': {
+                        'latitude': store.get('latitude') or (product_data['products'][0].get('store_location', {}) or {}).get('latitude'),
+                        'longitude': store.get('longitude') or (product_data['products'][0].get('store_location', {}) or {}).get('longitude')
+                    },
+                    'google_rating': store.get('google_rating'),
+                    'google_reviews_count': store.get('google_reviews_count'),
+                    'website': store.get('website', ''),
+                    'instagram_handle': product_data.get('instagram_handle'),
+                    'facebook_page': product_data.get('facebook_page'),
+                    'products': product_data['products'],
+                    'has_products': True,
+                    'product_count': len(product_data['products'])
+                })
+            else:
+                # Store found but no products extracted
+                enriched_stores.append({
+                    'name': store.get('name', ''),
+                    'address': store.get('address', ''),
+                    'phone': store.get('phone_number', ''),
+                    'location': {
+                        'latitude': store.get('latitude'),
+                        'longitude': store.get('longitude')
+                    },
+                    'google_rating': store.get('google_rating'),
+                    'google_reviews_count': store.get('google_reviews_count'),
+                    'website': store.get('website', ''),
+                    'products': [],
+                    'has_products': False,
+                    'product_count': 0
+                })
+
         search_time = time.time() - start_time
 
         result = {
             'parsed_query': parsed_query,
             'products': filtered_products,
+            'stores': enriched_stores,
             'total_products': len(filtered_products),
             'total_stores_searched': len(stores),
             'search_time': search_time,
@@ -813,16 +792,13 @@ class SearchService:
             f"📊 Results: {len(filtered_products)} products from {len(stores)} stores")
         print(f"{'='*60}\n")
 
-        # Cache the result
         self._cache_result(query_hash, search_request_data, result)
 
         return result
 
     def _filter_products(self, products, filters):
-        """Filter products based on user criteria (price, color, etc.)"""
         filtered = products
 
-        # Filter by price range
         if filters.get('price_min') or filters.get('price_max'):
             price_min = filters.get('price_min', 0)
             price_max = filters.get('price_max', float('inf'))
@@ -830,14 +806,17 @@ class SearchService:
             print(
                 f"   💰 Filtering by price: ₹{price_min:,.0f} - ₹{price_max:,.0f}")
 
+            # More lenient: include products without prices, only filter those with prices
             filtered = [
                 product for product in filtered
-                if product.get('price') and
-                price_min <= float(product['price']) <= price_max
+                # Include products without prices
+                if not product.get('price') or
+                # Or products within price range
+                (price_min <= float(product['price']) <= price_max)
             ]
-            print(f"   ✓ {len(filtered)} products in price range")
+            print(
+                f"   ✓ {len(filtered)} products in price range (including products without prices)")
 
-        # Filter by color
         if filters.get('color'):
             color = filters.get('color').lower()
             print(f"   🎨 Filtering by color: {color}")
@@ -849,17 +828,72 @@ class SearchService:
             ]
             print(f"   ✓ {len(filtered)} products match color")
 
-        # Filter by category if needed
         if filters.get('category'):
             category = filters.get('category').lower()
-            print(f"   📱 Filtering by category: {category}")
+            print(
+                f"   📱 Filtering by category: {category} (using Ollama semantic matching)")
 
-            filtered = [
-                product for product in filtered
-                if category in product.get('name', '').lower() or
-                category in product.get('description', '').lower()
-            ]
-            print(f"   ✓ {len(filtered)} products in category")
+            # Limit Ollama calls to avoid slowdown, but be more lenient
+            products_to_check = filtered[:10] if len(
+                filtered) > 10 else filtered
+            remaining_products = filtered[10:] if len(filtered) > 10 else []
+
+            matching_products = []
+
+            # Check products with Ollama (first 10)
+            for product in products_to_check:
+                product_text = f"{product.get('name', '')} {product.get('description', '')}".strip(
+                )
+                store_name = product.get('store_name', '').lower()
+
+                # If store name contains category, include product (stores are already filtered by category)
+                if category in store_name:
+                    matching_products.append(product)
+                    continue
+
+                if not product_text:
+                    # If no text but from relevant store, include it
+                    if category in store_name:
+                        matching_products.append(product)
+                    continue
+
+                try:
+                    match_result = self.nlp_parser.extract_with_ollama(
+                        product_text,
+                        extraction_type='category_match',
+                        context=category
+                    )
+
+                    # If Ollama says yes, include it
+                    if match_result and match_result.lower().strip() in ['yes', 'y', 'true', '1']:
+                        matching_products.append(product)
+                    # If Ollama fails or says no, do keyword fallback
+                    elif not match_result or match_result.lower().strip() in ['no', 'n', 'false', '0']:
+                        # More lenient keyword matching - check product text or store name
+                        if (category in product_text.lower() or
+                                any(word in product_text.lower() for word in category.split()) or
+                                category in store_name):
+                            matching_products.append(product)
+                except Exception as e:
+                    print(
+                        f"   ⚠️ Error checking category match for {product.get('name', 'Unknown')}: {str(e)}")
+                    # On error, include if keyword matches in product or store
+                    if category in product_text.lower() or category in store_name:
+                        matching_products.append(product)
+
+            # For remaining products, use keyword matching (faster)
+            for product in remaining_products:
+                product_text = f"{product.get('name', '')} {product.get('description', '')}".strip(
+                )
+                store_name = product.get('store_name', '').lower()
+                # Include if category matches in product text or store name
+                if (category in product_text.lower() or
+                    any(word in product_text.lower() for word in category.split()) or
+                        category in store_name):
+                    matching_products.append(product)
+
+            filtered = matching_products
+            print(f"   ✓ {len(filtered)} products match category")
 
         return filtered
 
